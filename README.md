@@ -26,9 +26,37 @@ The import name is unchanged, so existing code keeps working:
 from pyflightdata import FlightData
 ```
 
-The test suite calls flightradar24 directly rather than mocking it, so CI runs
-are informational: GitHub-hosted runners get Cloudflare-blocked regardless of
-code correctness, unrelated to whether the library itself works.
+Empty results and warnings
+--------------------------
+
+When flightradar24 blocks a request, does not know what you asked for, or changes its
+pages, the methods return an empty result and emit a `FlightDataWarning` saying why.
+To get an exception instead:
+
+```python
+import warnings
+from pyflightdata import FlightDataWarning
+
+warnings.simplefilter('error', FlightDataWarning)
+```
+
+Changes in 0.10.0
+-----------------
+
+flightradar24 rebuilt its data pages, which broke several methods. They work again, with
+a few differences due to what the site now publishes:
+
+- `get_countries`: no more `img` (flag); new `airports` (number of airports)
+- `get_airports`: no more `lat` and `lon`; new `city` and `icao`
+- `get_flights_from_to`: one record per scheduled departure for the current day and the
+  next 7 days, with the scheduled departure time but no arrival time
+
+Tests
+-----
+
+`pytest pyflightdata/test_unit.py` runs offline and gates the CI. The other tests call
+flightradar24 directly; they are informational in CI, as GitHub-hosted runners get
+blocked by Cloudflare regardless of code correctness.
 
 Licence
 -------

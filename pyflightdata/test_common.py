@@ -49,7 +49,7 @@ class TestCommon(object):
 
     def test_get_page_or_none_2(self):
         assert self.tp.get_page_or_none(
-            'http://www.flightradar24.com/') is not None
+            'https://www.flightradar24.com/') is not None
 
     def test_get_soup_or_none_1(self):
         assert self.tp.get_soup_or_none(None) is None
@@ -62,6 +62,6 @@ class TestCommon(object):
     def test_encode_and_get(self):
         assert self.tp.encode_and_get('test') is not None
 
-    def test_traverse(self):
-        assert self.tp.get_raw_data(
-            AIRPORT_BASE.format('India'), 'tbl-datatable', 'tbody', 'tr','td','a').__len__() > 0
+    def test_get_page_prop(self):
+        assert self.tp.get_page_prop(
+            AIRPORT_BASE.format('india'), 'Data/AirportsByCountry', 'airports').__len__() > 0

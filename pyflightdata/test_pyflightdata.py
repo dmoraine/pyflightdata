@@ -98,10 +98,13 @@ class TestOtherFeatures(object):
         assert f.get_airlines().__len__() > 0
 
     def test_get_fleet(self):
-        assert f.get_fleet('ai-aic').__len__() >= 0
+        assert f.get_fleet('ai-aic').__len__() > 0
 
     def test_get_flights(self):
         assert f.get_flights('ai1').__len__() >= 0
+
+    def test_get_flights_from_to(self):
+        assert f.get_flights_from_to('LHR', 'JFK').__len__() > 0
 
     def test_get_airport_weather(self):
         d = f.get_airport_weather('SIN')

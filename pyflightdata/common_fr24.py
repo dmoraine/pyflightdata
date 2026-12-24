@@ -20,21 +20,37 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from .common import ProcessorMixin
+import re
+from datetime import datetime, timezone
+
+from .common import ProcessorMixin, warn
 from .json_helper import fltr
 
-ROOT = 'http://www.flightradar24.com'
+ROOT = 'https://www.flightradar24.com'
 REG_BASE = 'https://api.flightradar24.com/common/v1/flight/list.json?query={0}&fetchBy=reg&page={2}&limit={3}&token={1}&timestamp={4}'
 FLT_BASE = 'https://api.flightradar24.com/common/v1/flight/list.json?query={0}&fetchBy=flight&page={2}&limit={3}&token={1}&timestamp={4}'
-AIRPORT_BASE = 'http://www.flightradar24.com/data/airports/{0}'
+AIRPORT_BASE = 'https://www.flightradar24.com/data/airports/{0}'
 AIRPORT_DATA_BASE = 'https://api.flightradar24.com/common/v1/airport.json?code={0}&page={2}&limit={3}&token={1}'
 AIRPORT_DATA_BASE_EARLIER = 'https://api.flightradar24.com/common/v1/airport.json?code={0}&plugin[]=&plugin-setting[schedule][mode]={5}&plugin-setting[schedule][timestamp]={4}&page={2}&limit={3}&token={1}'
 AIRLINE_BASE = 'https://www.flightradar24.com/data/airlines/{0}'
 AIRLINE_FLEET_BASE = 'https://www.flightradar24.com/data/airlines/{0}/fleet'
 AIRLINE_FLT_BASE = 'https://www.flightradar24.com/v1/search/web/find?query={0}&limit={1}&type=schedule'
-AIRLINE_FLT_BASE_POINTS = 'https://api.flightradar24.com/common/v1/search.json?query=default&origin={0}&destination={1}'
+AIRPORT_ROUTE_BASE = 'https://www.flightradar24.com/data/airports/{0}/routes?to={1}'
 IMAGE_BASE = 'https://www.flightradar24.com/aircrafts/images/?aircraft={0}'
 LOGIN_URL = 'https://www.flightradar24.com/user/login'
+
+LOGIN_REQUIRED = 'requires user login'
+
+
+def country_slug(country):
+    """Country name as found in the airports URLs: 'Myanmar (Burma)' -> 'myanmar-burma'"""
+    return re.sub(r'[^a-z0-9]+', '-', country.lower()).strip('-')
+
+
+def country_name(name):
+    """Undo the upper case of the site: 'ISLE OF MAN' -> 'Isle of Man'"""
+    name = re.sub(r'\b(And|Of|The)\b', lambda m: m.group().lower(), name.title())
+    return re.sub(r'\bUs$', 'US', name)
 
 
 class FR24(ProcessorMixin):
@@ -93,16 +109,13 @@ class FR24(ProcessorMixin):
         return data
 
     def get_raw_metars_hist(self, url):
-        return self.get_raw_data_class_all(url, 'master expandable')
+        return self.get_page_prop(url, 'Data/AirportWeather', 'weatherHistory') or []
 
     def process_raw_metars_hist(self, data):
         result = {}
-        for d in data:
-            cells = d.find_all('td')
-            if cells:
-                time = self.encode_and_get(cells[1].text.strip())
-                metar = self.encode_and_get(cells[0].text.strip())
-                result[time] = metar
+        for entry in data:
+            time = datetime.fromtimestamp(entry['timeUtc'], timezone.utc)
+            result[time.strftime('%Y-%m-%d %H:%M:%S')] = entry['metar']
         return result
 
     # Handle all the flights data
@@ -125,63 +138,25 @@ class FR24(ProcessorMixin):
     # Handle getting countries
 
     def get_raw_country_data(self):
-        return self.get_raw_data(AIRPORT_BASE.format(''), 'tbl-datatable', 'tbody', 'tr') or []
+        return self.get_page_prop(
+            AIRPORT_BASE.format(''), 'Data/Airports', 'airportsByCountry') or []
 
     def process_raw_country_data(self, data):
-        result = []
-        for entry in data:
-            cells = entry.find_all('td')
-            if cells:
-                # this will break one day
-                for cell in cells[1:2]:
-                    link = cell.find('a')
-                    if link and 'data-country' in link.attrs:
-                        record = {}
-                        self.process_country_link(link, record)
-                        images = link.find_all('img')
-                        self.process_country_image(images, record)
-                        result.append(record)
-        return result
-
-    def process_country_image(self, images, record):
-        if images:
-            for image in images:
-                record['img'] = image['data-bn-lazy-src']
-
-    def process_country_link(self, link, record):
-        for attr in link.attrs:
-            if attr not in ['href', 'class', 'onclick', 'title']:
-                attr_new = attr.replace('data-', '')
-                record[attr_new] = link[attr]
+        return [{'country': country_name(entry['name']), 'airports': entry['total']}
+                for entry in data]
 
     def get_countries_data(self):
         data = self.get_raw_country_data()
         return self.process_raw_country_data(data)
 
     # Handle getting the airports in a country
+
     def get_raw_airport_data(self, url):
-        return self.get_raw_data(url, 'tbl-datatable', 'tbody', 'tr') or []
+        return self.get_page_prop(url, 'Data/AirportsByCountry', 'airports') or []
 
     def process_raw_airport_data(self, data):
-        result = []
-        for entry in data:
-            cells = entry.find_all('td')
-            if cells:
-                for cell in cells:
-                    link = cell.find('a')
-                    if link and 'data-iata' in link.attrs:
-                        record = {}
-                        self.process_airports_link(link, record)
-                        result.append(record)
-        return result
-
-    def process_airports_link(self, link, record):
-        for attr in link.attrs:
-            if attr not in ['href', 'class', 'onclick']:
-                attr_new = attr.replace('data-', '')
-                if attr_new == 'title':
-                    attr_new = 'name'
-                record[attr_new] = link[attr]
+        return [{key: entry[key] for key in ('name', 'city', 'iata', 'icao')}
+                for entry in data]
 
     def get_airports_data(self, url):
         data = self.get_raw_airport_data(url)
@@ -199,44 +174,22 @@ class FR24(ProcessorMixin):
     # Handle getting all the airlines
 
     def get_raw_airlines_data(self, url):
-        return self.get_raw_data(url, 'tbl-datatable', 'tbody', 'tr') or []
+        return self.get_page_prop(url, 'Data/Airlines', 'airlines') or []
 
     def process_raw_airlines_data(self, data):
         result = []
         for entry in data:
-            record = {}
-            cells = entry.find_all('td')
-            if cells:
-                for cell in cells:
-                    link = cell.find('a')
-                    self.process_country_airlines(link, record)
-                    self.process_callsign_fleet_size(cell, record)
-            if len(record) > 0:
-                result.append(record)
+            record = {
+                'title': entry['name'],
+                'airline-code': entry['url'].split('/')[-1],
+                'callsign': ' / '.join(
+                    code for code in (entry['iata'], entry['icao']) if code),
+                'fleet-size': '{0} aircraft'.format(entry['aircraft'] or 0),
+            }
+            if entry['logoUrl']:
+                record['img'] = entry['logoUrl']
+            result.append(record)
         return result
-
-    def process_callsign_fleet_size(self, cell, record):
-        if 'class' in cell.attrs and 'text-right' in cell['class']:
-            value = self.encode_and_get(cell.text.strip())
-            if 'aircraft' in value:
-                record['fleet-size'] = value
-            else:
-                record['callsign'] = value
-
-    def process_country_airlines(self, link, record):
-        if link and 'data-country' in link.attrs:
-            for attr in link.attrs:
-                if attr not in ['href', 'class', 'onclick', 'target', 'data-country']:
-                    attr_new = attr.replace('data-', '')
-                    record[attr_new] = link[attr]
-            href = link['href']
-            if href:
-                code = href.split('/')[-1:]
-                record['airline-code'] = code[0]
-            span = link.find('span')
-            if span:
-                images = span.find_all('img')
-                self.process_country_image(images, record)
 
     def get_airlines_data(self, url):
         data = self.get_raw_airlines_data(url)
@@ -245,33 +198,19 @@ class FR24(ProcessorMixin):
     # Handle getting the fleet
 
     def get_raw_airline_fleet_data(self, url):
-        tables = self.get_raw_data_class_all(
-            url, 'table table-condensed table-hover')
-        rows = []
-        for table in tables:
-            rows.extend(table.find('tbody').find_all('tr'))
-        return rows
+        fleet = self.get_page_prop(url, 'Data/AirlineFleet', 'fleet') or {}
+        # The site groups the aircraft by family (A320neo, 777...)
+        return [aircraft for family in fleet.get('families') or []
+                for aircraft in family['aircraft']]
 
     def process_raw_airline_fleet_data(self, data, authenticated):
         result = []
-        for parent in data:
-            cells = parent.find_all('td')
-            # Rows without at least the reg + type columns are layout/header
-            # artifacts from flightradar24's markup, not fleet entries; skip them
-            # instead of raising IndexError when the site tweaks its HTML.
-            if len(cells) < 2:
-                continue
-            reg_link = cells[0].find('a')
-            if reg_link is None:
-                continue
-            record = {}
-            record['reg'] = reg_link.text.strip()
-            record['type'] = cells[1].text.strip()
-            record['msn'] = 'requires user login'
-            record['age'] = 'requires user login'
-            if authenticated and len(cells) >= 4:
-                record['msn'] = cells[2].text.strip()
-                record['age'] = cells[3].text.strip()
+        for entry in data:
+            record = {'reg': entry['registration'], 'type': entry['type']}
+            for key in ('msn', 'age'):
+                # Also empty for accounts whose plan does not include them
+                value = entry[key] if authenticated else None
+                record[key] = LOGIN_REQUIRED if value is None else str(value)
             result.append(record)
         return result
 
@@ -279,12 +218,52 @@ class FR24(ProcessorMixin):
         data = self.get_raw_airline_fleet_data(url)
         return self.process_raw_airline_fleet_data(data, authenticated)
 
+    # Handle getting the flights between two airports
+
+    def get_raw_route_data(self, url):
+        props = self.get_page_props(url, 'Data/AirportRoutes')
+        if props is None:
+            return None
+        if not props.get('selectedAirport') or not props.get('schedule'):
+            warn('{0}: no schedule for this destination, it is probably unknown '
+                 'to flightradar24'.format(url))
+            return None
+        return props
+
+    def process_raw_route_data(self, data):
+        if not data:
+            return []
+        origin, destination = [
+            {'name': airport['name'],
+             'code': {'iata': airport['iata'], 'icao': airport['icao']}}
+            for airport in (data['airport'], data['selectedAirport'])]
+        result = []
+        # The site gives one row per flight number with its departures by day;
+        # return one record per departure, laid out like the other flights.
+        for flight in data['schedule']['flights']:
+            airline = flight['airline'] or {}
+            # No departure at all may come as an empty list instead of a dict
+            for departure in (flight['departures'] or {}).values():
+                result.append({
+                    'identification': {'number': {'default': flight['flightNumber']}},
+                    'aircraft': {'model': {'code': departure['aircraft']}},
+                    'airline': {
+                        'name': airline.get('name'),
+                        'code': {'iata': airline.get('iata'), 'icao': airline.get('icao')}},
+                    'airport': {'origin': origin, 'destination': destination},
+                    'time': {'scheduled': {'departure': departure['time']}},
+                })
+        result.sort(key=lambda flight: flight['time']['scheduled']['departure'])
+        return fltr(result, self.FILTER_JSON_KEYS) or []
+
+    def get_route_data(self, url):
+        data = self.get_raw_route_data(url)
+        return self.process_raw_route_data(data)
+
     # Handle getting the all the flights
 
-    def get_airline_flight_data(self, url, by_airports=False):
-        json_key = 'result.response.flight.data' if by_airports else 'results'
-        data = self.get_raw_data_json(
-            url, json_key)
+    def get_airline_flight_data(self, url):
+        data = self.get_raw_data_json(url, 'results')
         return self.filter_and_get_data(data) or []
 
     def check_last_key(self,key):

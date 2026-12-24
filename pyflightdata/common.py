@@ -22,6 +22,7 @@
 
 import json
 import time
+import warnings
 
 from bs4 import BeautifulSoup
 from jsonpath_rw import parse
@@ -31,6 +32,44 @@ from jsonpath_rw import parse
 # fingerprint so the requests pass through. Its Session API is a drop-in
 # replacement for requests.Session.
 from curl_cffi.requests import Session
+
+
+# Statuses worth a second attempt. Cloudflare challenges (403) and missing pages
+# (404) are not: asking again gets the same answer.
+RETRY_STATUSES = (429, 500, 502, 503, 504)
+RETRY_DELAY = 10
+
+
+class FlightDataWarning(UserWarning):
+    """flightradar24 could not be reached, or answered something unexpected.
+
+    The API returns empty results in those cases; this warning is what tells
+    them apart from a genuine absence of data. To get an exception instead::
+
+        import warnings
+        from pyflightdata import FlightDataWarning
+        warnings.simplefilter('error', FlightDataWarning)
+    """
+
+
+def warn(message):
+    warnings.warn(message, FlightDataWarning, stacklevel=3)
+
+
+def is_cloudflare_challenge(response):
+    headers = getattr(response, 'headers', None) or {}
+    return headers.get('cf-mitigated') == 'challenge'
+
+
+def describe_failure(response):
+    if is_cloudflare_challenge(response):
+        return 'blocked by a Cloudflare challenge (HTTP {0})'.format(response.status_code)
+    return 'HTTP {0}'.format(response.status_code)
+
+
+def strip_query(url):
+    # Query strings carry the subscription token: keep them out of messages.
+    return url.split('?')[0]
 
 
 class FlightMixin(object):
@@ -83,67 +122,76 @@ class ProcessorMixin(object):
         return self.json_loads_byteified(result.content) if result.status_code == 200 else None
 
     def get_page_or_none(self, url):
+        headers = {
+            'Origin': 'https://www.flightradar24.com',
+            'Referer': 'https://www.flightradar24.com'
+        }
         try:
-            headers = {
-                'Origin': 'https://www.flightradar24.com',
-                'Referer': 'https://www.flightradar24.com'
-            }
             result = FlightMixin.session.get(url, headers=headers)
-            if result.status_code != 200:
-                print("HTML code {0} - Retry in 10 seconds...".format(result.status_code))
-                time.sleep(10)
+            if result.status_code in RETRY_STATUSES:
+                time.sleep(RETRY_DELAY)
                 result = FlightMixin.session.get(url, headers=headers)
-        except:
+        except Exception as error:
+            # Only the type: curl error messages can quote the full URL.
+            warn('{0}: request failed ({1})'.format(
+                strip_query(url), type(error).__name__))
             return None
-        return result.content if result.status_code == 200 else None
+        if result.status_code != 200:
+            warn('{0}: {1}'.format(strip_query(url), describe_failure(result)))
+            return None
+        return result.content
 
     def get_soup_or_none(self, content):
         try:
-            return BeautifulSoup(content, "html5lib", from_encoding='utf-8')
-        except:
+            return BeautifulSoup(content, "lxml", from_encoding='utf-8')
+        except Exception:
             return None
 
-    def traverse(self, soup, key, elements, by_class=False):
-        results = []
-        # Logic
-        # Get the key element
-        # Loop on each element except the last one
-        # This is to traverse to the last element which is what we need
-        # Once done with the list, if element is not none, get the needed value from there
-        # Handle multiple results in each level
-        res = soup.find_all(attrs={'id': key}) if not by_class else soup.find(
-            attrs={'class': key})
-        if elements:
-            for element in elements[:-1]:
-                next_level = []
-                for r in res:
-                    next_level.extend(r.find_all(element))
-                res = next_level
-            for r in res:
-                results.extend(r.find_all(elements[-1]))
-            return results
-        return res
+    def get_page_props(self, url, component):
+        """Return the data behind one of flightradar24's /data/ pages.
 
-    def get_raw_data(self, url, elemid, *elements):
-        content = self.get_page_or_none(url)
-        if content:
-            soup = self.get_soup_or_none(content)
-            if soup:
-                return self.traverse(soup, elemid, elements)
+        These pages are rendered by Inertia.js: the HTML is an empty shell whose
+        ``data-page`` attribute holds, as JSON, the name of the page component
+        and the ``props`` (the actual data) it displays.
 
-    def get_raw_data_class(self, url, klass, *elements):
-        content = self.get_page_or_none(url)
-        if content:
-            soup = self.get_soup_or_none(content)
-            if soup:
-                return self.traverse(soup, klass, elements, True)
+        Args:
+            url (str): The page to fetch
+            component (str): The component expected, e.g. ``Data/AirlineFleet``.
+                For a country, airport or airline it does not know, the site
+                redirects to a generic listing, i.e. to another component.
 
-    def get_raw_data_class_all(self, url, klass):
+        Returns:
+            dict: The props, or None (after a FlightDataWarning) if unavailable
+        """
         content = self.get_page_or_none(url)
-        if content:
-            soup = self.get_soup_or_none(content)
-            if soup:
-                return soup.find_all(attrs={'class': klass})
+        if not content:
+            return None
+        soup = self.get_soup_or_none(content)
+        node = soup.find(attrs={'data-page': True}) if soup else None
+        try:
+            page = json.loads(node['data-page'])
+            served, props = page['component'], page['props']
+        except (TypeError, KeyError, ValueError):
+            warn('{0}: no page data found, flightradar24 probably changed its '
+                 'page format'.format(strip_query(url)))
+            return None
+        if served != component:
+            warn('{0}: got page {1} instead of {2}, the country, airport or '
+                 'airline is probably unknown to flightradar24'.format(
+                     strip_query(url), served, component))
+            return None
+        return props
+
+    def get_page_prop(self, url, component, name):
+        """Return a single prop of a page, see ``get_page_props``."""
+        props = self.get_page_props(url, component)
+        if props is None:
+            return None
+        if name not in props:
+            warn('{0}: {1!r} is missing from the page data, flightradar24 '
+                 'probably changed its page format'.format(strip_query(url), name))
+            return None
+        return props[name]
 
     def get_raw_data_json(self, url, path):
         content = self.get_page_or_none(url)

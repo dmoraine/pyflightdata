@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyflightdata2"
-version = "0.9.0"
+version = "0.10.0"
 description = "Get flight data from flightradar24 from within Python code (community-maintained continuation of pyflightdata)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -25,7 +25,6 @@ dependencies = [
     "beautifulsoup4>=4.8.1",
     "jsonpath-rw",
     "metar",
-    "html5lib",
 ]
 
 [project.urls]
