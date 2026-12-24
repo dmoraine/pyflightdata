@@ -42,6 +42,7 @@ class FlightData(FlightMixin):
     Args:
         email (str): optional email ID used to login to flightradar24
         password (str): password for the user ID
+        proxy (str): optional proxy URL, see set_proxy
 
     Example::
 
@@ -53,10 +54,31 @@ class FlightData(FlightMixin):
 
     _fr24 = FR24()
 
-    def __init__(self, email=None, password=None):
+    def __init__(self, email=None, password=None, proxy=None):
         super(FlightData, self).__init__()
+        if proxy:
+            self.set_proxy(proxy)
         if email and password:
             self.login(email, password)
+
+    def set_proxy(self, proxy):
+        """Send all the requests through a proxy.
+
+        The HTTP session is shared, so this applies to every FlightData object. Without a call to this method,
+        the usual HTTPS_PROXY and ALL_PROXY environment variables are honoured.
+
+        Args:
+            proxy (str): The URL of an HTTP or SOCKS proxy, or None to stop using one
+
+        Example::
+
+            from pyflightdata import FlightData
+            f=FlightData(proxy='http://user:password@localhost:3128')
+            f.set_proxy('socks5h://localhost:1080')
+            f.set_proxy(None)
+
+        """
+        FlightMixin.session.proxies = {'all': proxy} if proxy else {}
 
     # Flight related information - primarily from flightradar24
     def get_flight_for_date(self,flight_number,date_str):
@@ -224,6 +246,39 @@ class FlightData(FlightMixin):
         url = REG_BASE.format(tail_number, str(self.AUTH_TOKEN), page, limit, self._fr24.timestamp)
         return self._fr24.get_data(url, True)
 
+    def download_flight_track(self, flight, file_format='kml'):
+        """Download the track of a past or live flight as a KML or CSV file.
+
+        This requires a login, with a flightradar24 plan that includes these downloads. Each download counts against
+        the quota of the account.
+
+        Args:
+            flight (dict): A flight, as returned by get_history_by_flight_number or get_history_by_tail_number
+            file_format (str): 'kml' or 'csv'
+
+        Returns:
+            bytes: The content of the file, or None if it is not available; a FlightDataWarning then tells why
+
+        Example::
+
+            from pyflightdata import FlightData
+            f=FlightData()
+            f.login(myemail,mypassword)
+            landed=[flight for flight in f.get_history_by_flight_number('BA117')
+                    if flight['status']['text'].startswith('Landed')]
+            track=f.download_flight_track(landed[0],'csv')
+            if track:
+                with open('BA117.csv','wb') as output:
+                    output.write(track)
+
+        """
+        if file_format not in ('kml', 'csv'):
+            raise ValueError("file_format must be 'kml' or 'csv'")
+        if not self.is_authenticated():
+            warn('download: a login is required')
+            return None
+        return self._fr24.get_flight_track(flight, file_format)
+
     def get_countries(self):
         """Returns a list of all countries
         This can be used to get the country name as it is known on flightradar24
@@ -274,8 +329,8 @@ class FlightData(FlightMixin):
             f=FlightData()
             #optional login
             f.login(myemail,mypassword)
-            f.get_info_by_flight_number('VT-ANL')
-            f.get_info_by_flight_number('VT-ANL',page=1,limit=10)
+            f.get_info_by_tail_number('VT-ANL')
+            f.get_info_by_tail_number('VT-ANL',page=1,limit=10)
         """
         self._fr24.check_last_key(tail_number)
         url = REG_BASE.format(tail_number, str(self.AUTH_TOKEN), page, limit, self._fr24.timestamp)
@@ -644,8 +699,8 @@ class FlightData(FlightMixin):
             f=FlightData()
             #optional login
             f.login(myemail,mypassword)
-            f.get_images_by_flight_number('VT-ANL')
-            f.get_images_by_flight_number('VT-ANL',page=1,limit=10)
+            f.get_images_by_tail_number('VT-ANL')
+            f.get_images_by_tail_number('VT-ANL',page=1,limit=10)
         """
         self._fr24.check_last_key(tail_number)
         url = REG_BASE.format(tail_number, str(self.AUTH_TOKEN), page, limit,self._fr24.timestamp)

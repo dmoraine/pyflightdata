@@ -336,6 +336,11 @@ class TestPages(object):
         assert flights[1]['airport']['origin']['code']['iata'] == 'LHR'
         assert flights[1]['airport']['destination']['code']['icao'] == 'KJFK'
         assert flights[1]['aircraft']['model']['code'] == 'B78X'
+        # Read by existing users of this method, e.g. iata-arrivals-cli
+        assert flights[1]['identification']['callsign'] == 'None'
+        assert flights[1]['aircraft']['model']['text'] == 'None'
+        assert flights[1]['status']['text'] == 'None'
+        assert flights[1]['time']['estimated']['departure'] == 'None'
 
     def test_no_direct_flight_is_not_an_anomaly(self, site):
         site.serve(_page('Data/AirportRoutes', airport=self.LHR, selectedAirport=self.JFK,
@@ -388,6 +393,73 @@ class TestFailuresAreReported(object):
         monkeypatch.setattr(FlightData.session, 'post', lambda **kwargs: CHALLENGE)
         with pytest.warns(FlightDataWarning, match='login: blocked by a Cloudflare'):
             assert FlightData().login('a@b.com', 'pw') is False
+
+
+class TestDownload(object):
+
+    FLIGHT = {'identification': {'id': '43197da5'},
+              'time': {'scheduled': {'departure': 1798014000},
+                       'real': {'departure': 1798015349}}}
+    QUOTA = _Response(content=b'{"quotaLeft": 10}')
+
+    @pytest.fixture
+    def client(self):
+        f = FlightData()
+        f.AUTH_TOKEN = 'tok'
+        return f
+
+    def test_download(self, site, client, no_warning):
+        site.serve(self.QUOTA, _Response(content=b'<?xml version="1.0"?><kml/>'))
+        assert client.download_flight_track(self.FLIGHT).endswith(b'<kml/>')
+        assert site.urls[1] == ('https://www.flightradar24.com/download/?flight=43197da5'
+                                '&file=kml&trailLimit=0&history=1798014000')
+
+    def test_history_provides_the_flight_id(self, site, client, no_warning):
+        row = {'identification': {'id': '43197da5', 'row': 1, 'number': {'default': 'BA117'}},
+               'airport': {'origin': {'id': 1942, 'name': 'x'}},
+               'time': {'other': {'updated': 1}}}
+        site.serve(_Response(content=json.dumps(
+            {'result': {'response': {'data': [row]}}}).encode()))
+        flight = client.get_history_by_flight_number('BA117')[0]
+        assert flight['identification'] == {'id': '43197da5', 'number': {'default': 'BA117'}}
+        assert flight['airport']['origin'] == {'name': 'x'}
+        client.clear_last_request()
+
+    def test_requires_login(self, site):
+        with pytest.warns(FlightDataWarning, match='login is required'):
+            assert FlightData().download_flight_track(self.FLIGHT) is None
+        assert site.urls == []
+
+    def test_quota_used_up(self, site, client):
+        site.serve(_Response(content=b'{"quotaLeft": 0}'))
+        with pytest.warns(FlightDataWarning, match='quota'):
+            assert client.download_flight_track(self.FLIGHT) is None
+        assert len(site.urls) == 1
+
+    def test_flight_without_track(self, site, client):
+        flight = dict(self.FLIGHT, identification={'number': {}})
+        with pytest.warns(FlightDataWarning, match='no track'):
+            assert client.download_flight_track(flight) is None
+        assert site.urls == []
+
+    def test_html_answer_is_not_a_track(self, site, client):
+        site.serve(self.QUOTA, _Response(content=b'\n<!DOCTYPE html><html></html>'))
+        with pytest.warns(FlightDataWarning, match='no csv file'):
+            assert client.download_flight_track(self.FLIGHT, 'csv') is None
+
+    def test_unknown_format(self, client):
+        with pytest.raises(ValueError):
+            client.download_flight_track(self.FLIGHT, 'gpx')
+
+
+class TestProxy(object):
+
+    def test_set_and_unset(self, monkeypatch):
+        monkeypatch.setattr(FlightData.session, 'proxies', {})
+        f = FlightData(proxy='http://localhost:3128')
+        assert FlightData.session.proxies == {'all': 'http://localhost:3128'}
+        f.set_proxy(None)
+        assert FlightData.session.proxies == {}
 
 
 class TestCountryNames(object):

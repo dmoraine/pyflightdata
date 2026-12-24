@@ -20,6 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import json
 import re
 from datetime import datetime, timezone
 
@@ -37,6 +38,8 @@ AIRLINE_FLEET_BASE = 'https://www.flightradar24.com/data/airlines/{0}/fleet'
 AIRLINE_FLT_BASE = 'https://www.flightradar24.com/v1/search/web/find?query={0}&limit={1}&type=schedule'
 AIRPORT_ROUTE_BASE = 'https://www.flightradar24.com/data/airports/{0}/routes?to={1}'
 IMAGE_BASE = 'https://www.flightradar24.com/aircrafts/images/?aircraft={0}'
+DOWNLOAD_URL = 'https://www.flightradar24.com/download/?flight={0}&file={1}&trailLimit=0&history={2}'
+DOWNLOAD_QUOTA_URL = 'https://www.flightradar24.com/download/check-quota?flight={0}'
 LOGIN_URL = 'https://www.flightradar24.com/user/login'
 
 LOGIN_REQUIRED = 'requires user login'
@@ -122,7 +125,17 @@ class FR24(ProcessorMixin):
 
     def get_raw_flight_data(self, url):
         data = self.get_raw_data_json(url, 'result.response.data')
-        return self.filter_and_get_data(data) or []
+        result = []
+        for entry in (data[0] if data else None) or []:
+            record = fltr(entry, self.FILTER_JSON_KEYS)
+            if record:
+                # The filter drops every internal id, but this one identifies
+                # the flight when downloading its track.
+                flight_id = (entry.get('identification') or {}).get('id')
+                if flight_id:
+                    record['identification']['id'] = flight_id
+                result.append(record)
+        return result
 
     def process_raw_flight_data(self, data, by_tail=False):
         # TODO check later if we need to parse this data - for now return full set
@@ -239,19 +252,26 @@ class FR24(ProcessorMixin):
             for airport in (data['airport'], data['selectedAirport'])]
         result = []
         # The site gives one row per flight number with its departures by day;
-        # return one record per departure, laid out like the other flights.
+        # return one record per departure, laid out like the other flights. What
+        # the page does not tell is None, i.e. 'None' once filtered as elsewhere.
         for flight in data['schedule']['flights']:
             airline = flight['airline'] or {}
             # No departure at all may come as an empty list instead of a dict
             for departure in (flight['departures'] or {}).values():
                 result.append({
-                    'identification': {'number': {'default': flight['flightNumber']}},
-                    'aircraft': {'model': {'code': departure['aircraft']}},
+                    'identification': {
+                        'number': {'default': flight['flightNumber']},
+                        'callsign': None},
+                    'status': {'text': None},
+                    'aircraft': {'model': {'code': departure['aircraft'], 'text': None}},
                     'airline': {
                         'name': airline.get('name'),
                         'code': {'iata': airline.get('iata'), 'icao': airline.get('icao')}},
                     'airport': {'origin': origin, 'destination': destination},
-                    'time': {'scheduled': {'departure': departure['time']}},
+                    'time': {
+                        'scheduled': {'departure': departure['time'], 'arrival': None},
+                        'real': {'departure': None, 'arrival': None},
+                        'estimated': {'departure': None, 'arrival': None}},
                 })
         result.sort(key=lambda flight: flight['time']['scheduled']['departure'])
         return fltr(result, self.FILTER_JSON_KEYS) or []
@@ -259,6 +279,42 @@ class FR24(ProcessorMixin):
     def get_route_data(self, url):
         data = self.get_raw_route_data(url)
         return self.process_raw_route_data(data)
+
+    # Handle downloading the track of a flight
+
+    def get_download_quota(self, flight_id):
+        """Number of downloads left for the account, None if unavailable"""
+        content = self.get_page_or_none(DOWNLOAD_QUOTA_URL.format(flight_id))
+        if content is None:
+            return None
+        try:
+            return int(json.loads(content)['quotaLeft'])
+        except (ValueError, KeyError, TypeError):
+            warn('download: could not read the quota of the account')
+            return None
+
+    def get_flight_track(self, flight, file_format):
+        flight_id = flight['identification'].get('id')
+        times = [flight['time'][kind]['departure'] for kind in ('scheduled', 'real')]
+        times = [time for time in times if isinstance(time, int)]
+        if not flight_id or not times:
+            warn('download: this flight has no track (not departed yet, or canceled)')
+            return None
+        quota = self.get_download_quota(flight_id)
+        if quota is None:
+            return None
+        if quota <= 0:
+            warn('download: the quota of the account is used up')
+            return None
+        content = self.get_page_or_none(
+            DOWNLOAD_URL.format(flight_id, file_format, min(times)))
+        # Failures are served as regular HTML pages
+        if content is not None and (
+                not content or content.lstrip()[:9].lower() in (b'<!doctype', b'<html')):
+            warn('download: no {0} file available for flight {1}'.format(
+                file_format, flight_id))
+            return None
+        return content
 
     # Handle getting the all the flights
 
