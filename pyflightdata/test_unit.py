@@ -29,14 +29,17 @@ blocks GitHub-hosted runners). Anything that would make an HTTP request is
 either fed canned input or monkeypatched.
 """
 
+import html
+import json
 import time
+import warnings
 from datetime import datetime
 
-from bs4 import BeautifulSoup
+import pytest
 
-from . import conftest
-from .common import ProcessorMixin
-from .common_fr24 import FR24
+from . import common, conftest
+from .common import FlightDataWarning, ProcessorMixin
+from .common_fr24 import FR24, country_name, country_slug
 from .flightdata import FlightData
 from .json_helper import fltr
 from .utils import nowtimestamp_millis, totimestamp
@@ -147,10 +150,6 @@ class TestProcessorMixin(object):
 # common_fr24.FR24 - pure logic, no network
 # ---------------------------------------------------------------------------
 
-def _rows_from_html(html):
-    return BeautifulSoup(html, 'html5lib').find_all('tr')
-
-
 class TestFR24State(object):
 
     def test_check_last_key_resets_timestamp_on_new_key(self):
@@ -197,47 +196,286 @@ class TestFR24State(object):
         assert fr.timestamp == ''
 
 
-class TestFR24FleetParsing(object):
+# ---------------------------------------------------------------------------
+# Inertia.js pages (/data/...), using trimmed copies of the real payloads
+# ---------------------------------------------------------------------------
 
-    FLEET_HTML = (
-        '<table><tbody>'
-        '<tr><td><a>9V-ABC</a></td><td>A359</td><td>1234</td><td>5.6</td></tr>'
-        '</tbody></table>'
-    )
+class _Response(object):
+    def __init__(self, status_code=200, content=b'', headers=None):
+        self.status_code = status_code
+        self.content = content
+        self.headers = headers or {}
 
-    def test_unauthenticated_masks_msn_and_age(self):
-        fr = FR24()
-        out = fr.process_raw_airline_fleet_data(_rows_from_html(self.FLEET_HTML), False)
-        assert out[0]['reg'] == '9V-ABC'
-        assert out[0]['type'] == 'A359'
-        assert out[0]['msn'] == 'requires user login'
-        assert out[0]['age'] == 'requires user login'
 
-    def test_authenticated_exposes_msn_and_age(self):
-        fr = FR24()
-        out = fr.process_raw_airline_fleet_data(_rows_from_html(self.FLEET_HTML), True)
-        assert out[0]['msn'] == '1234'
-        assert out[0]['age'] == '5.6'
+def _page(component, **props):
+    data = json.dumps({'component': component, 'props': props, 'url': '/'})
+    return _Response(content=(
+        '<!DOCTYPE html><html><body><div id="app" data-page="{0}"></div>'
+        '</body></html>').format(html.escape(data)).encode('utf-8'))
 
-    def test_row_without_anchor_is_skipped(self):
-        fr = FR24()
-        html = '<table><tbody><tr><td>x</td><td>y</td></tr></tbody></table>'
-        out = fr.process_raw_airline_fleet_data(_rows_from_html(html), False)
-        assert out == []
 
-    def test_short_row_is_skipped(self):
-        fr = FR24()
-        html = '<table><tbody><tr><td>only-one-cell</td></tr></tbody></table>'
-        out = fr.process_raw_airline_fleet_data(_rows_from_html(html), False)
-        assert out == []
+CHALLENGE = _Response(403, b'<title>Just a moment...</title>',
+                      {'cf-mitigated': 'challenge'})
 
-    def test_authenticated_short_row_falls_back_to_masked(self):
-        # authenticated but the site only returned reg + type columns
-        fr = FR24()
-        html = '<table><tbody><tr><td><a>9V-XYZ</a></td><td>B789</td></tr></tbody></table>'
-        out = fr.process_raw_airline_fleet_data(_rows_from_html(html), True)
-        assert out[0]['reg'] == '9V-XYZ'
-        assert out[0]['msn'] == 'requires user login'
+
+@pytest.fixture
+def site(monkeypatch):
+    """Serve canned responses, in order, and record the requested URLs."""
+    class Site(object):
+        def __init__(self):
+            self.urls = []
+            self.responses = []
+
+        def serve(self, *responses):
+            self.responses = list(responses)
+
+        def get(self, url, **kwargs):
+            self.urls.append(url)
+            response = self.responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+    fake = Site()
+    monkeypatch.setattr(FlightData.session, 'get', fake.get)
+    monkeypatch.setattr(common.time, 'sleep', lambda seconds: None)
+    return fake
+
+
+@pytest.fixture
+def no_warning():
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', FlightDataWarning)
+        yield
+
+
+@pytest.mark.usefixtures('no_warning')
+class TestPages(object):
+
+    AIRCRAFT = {'registration': 'G-TTNA', 'msn': '08108', 'type': 'Airbus A320-251N',
+                'typeCode': 'A20N', 'age': 8}
+    LHR = {'id': 1942, 'name': 'London Heathrow Airport', 'iata': 'LHR', 'icao': 'EGLL'}
+    JFK = {'id': 1598, 'name': 'New York John F. Kennedy International Airport',
+           'iata': 'JFK', 'icao': 'KJFK'}
+
+    def test_countries(self, site):
+        site.serve(_page('Data/Airports', airportsByCountry=[
+            {'id': 1, 'name': 'AFGHANISTAN', 'total': 14}]))
+        assert FlightData().get_countries() == [
+            {'country': 'Afghanistan', 'airports': 14}]
+        # Plain http gets challenged by Cloudflare
+        assert site.urls[0].startswith('https://')
+
+    def test_airports(self, site):
+        site.serve(_page('Data/AirportsByCountry', airports=[
+            {'id': 822, 'slug': 'x', 'name': 'São "Test" Airport', 'city': 'Delhi',
+             'iata': 'DEL', 'icao': 'VIDP', 'total': 11524, 'url': '/x'}]))
+        assert FlightData().get_airports('Myanmar (Burma)') == [
+            {'name': 'São "Test" Airport', 'city': 'Delhi', 'iata': 'DEL', 'icao': 'VIDP'}]
+        assert site.urls == ['https://www.flightradar24.com/data/airports/myanmar-burma']
+
+    def test_airlines(self, site):
+        site.serve(_page('Data/Airlines', airlines=[
+            {'name': 'Aegean Airlines', 'iata': 'A3', 'icao': 'AEE', 'aircraft': 64,
+             'url': '/data/airlines/a3-aee', 'logoUrl': 'https://cdn/80.png'},
+            {'name': 'AEROSPEED', 'iata': None, 'icao': 'AFM', 'aircraft': 8,
+             'url': '/data/airlines/afm', 'logoUrl': None}]))
+        assert FlightData().get_airlines() == [
+            {'title': 'Aegean Airlines', 'airline-code': 'a3-aee', 'callsign': 'A3 / AEE',
+             'fleet-size': '64 aircraft', 'img': 'https://cdn/80.png'},
+            {'title': 'AEROSPEED', 'airline-code': 'afm', 'callsign': 'AFM',
+             'fleet-size': '8 aircraft'}]
+
+    def test_fleet_authenticated(self, site):
+        site.serve(_page('Data/AirlineFleet', fleet={'families': [
+            {'aircraft': [self.AIRCRAFT]},
+            {'aircraft': [dict(self.AIRCRAFT, registration='G-XLEA')]}]}))
+        f = FlightData()
+        f.AUTH_TOKEN = 'tok'
+        fleet = f.get_fleet('ba-baw')
+        assert [aircraft['reg'] for aircraft in fleet] == ['G-TTNA', 'G-XLEA']
+        assert fleet[0] == {
+            'reg': 'G-TTNA', 'type': 'Airbus A320-251N', 'msn': '08108', 'age': '8'}
+
+    def test_fleet_anonymous(self, site):
+        locked = dict(self.AIRCRAFT, msn=None, age=None)
+        site.serve(_page('Data/AirlineFleet',
+                         fleet={'locked': True, 'families': [{'aircraft': [locked]}]}))
+        fleet = FlightData().get_fleet('ba-baw')
+        assert fleet[0]['msn'] == 'requires user login'
+        assert fleet[0]['age'] == 'requires user login'
+
+    def test_brand_new_aircraft_is_not_masked(self):
+        out = FR24().process_raw_airline_fleet_data([dict(self.AIRCRAFT, age=0)], True)
+        assert out[0]['age'] == '0'
+
+    def test_metars_hist(self, site):
+        site.serve(_page('Data/AirportWeather', weatherHistory=[
+            {'timeUtc': 1798123800, 'metar': 'EGLL 241450Z AUTO 25015KT'}]))
+        assert FlightData().get_airport_metars_hist('LHR') == {
+            '2026-12-24 14:50:00': 'EGLL 241450Z AUTO 25015KT'}
+
+    def test_flights_from_to(self, site):
+        airline = {'name': 'British Airways', 'iata': 'BA', 'icao': 'BAW'}
+        site.serve(_page('Data/AirportRoutes', airport=self.LHR, selectedAirport=self.JFK,
+                         schedule={'days': ['2026-12-24', '2026-12-25'], 'flights': [
+                             {'flightNumber': 'BA113', 'airline': airline, 'departures': {
+                                 '2026-12-24': {'time': 1798130400, 'aircraft': 'B78X'},
+                                 '2026-12-25': {'time': 1798216800, 'aircraft': 'B789'}}},
+                             {'flightNumber': 'BA115', 'airline': None, 'departures': {
+                                 '2026-12-24': {'time': 1798121700, 'aircraft': 'B789'}}},
+                             {'flightNumber': 'BA999', 'airline': airline, 'departures': []},
+                         ]}))
+        flights = FlightData().get_flights_from_to('LHR', 'JFK')
+        assert site.urls == ['https://www.flightradar24.com/data/airports/LHR/routes?to=JFK']
+        assert [(f['identification']['number']['default'],
+                 f['time']['scheduled']['departure']) for f in flights] == [
+            ('BA115', 1798121700), ('BA113', 1798130400), ('BA113', 1798216800)]
+        assert flights[1]['airline'] == {
+            'name': 'British Airways', 'code': {'iata': 'BA', 'icao': 'BAW'}}
+        assert flights[1]['airport']['origin']['code']['iata'] == 'LHR'
+        assert flights[1]['airport']['destination']['code']['icao'] == 'KJFK'
+        assert flights[1]['aircraft']['model']['code'] == 'B78X'
+        # Read by existing users of this method, e.g. iata-arrivals-cli
+        assert flights[1]['identification']['callsign'] == 'None'
+        assert flights[1]['aircraft']['model']['text'] == 'None'
+        assert flights[1]['status']['text'] == 'None'
+        assert flights[1]['time']['estimated']['departure'] == 'None'
+
+    def test_no_direct_flight_is_not_an_anomaly(self, site):
+        site.serve(_page('Data/AirportRoutes', airport=self.LHR, selectedAirport=self.JFK,
+                         schedule={'days': [], 'flights': []}))
+        assert FlightData().get_flights_from_to('LHR', 'JFK') == []
+
+
+class TestFailuresAreReported(object):
+
+    CALLS = [('get_countries',), ('get_airports', 'India'), ('get_airlines',),
+             ('get_fleet', 'ba-baw'), ('get_airport_metars_hist', 'LHR'),
+             ('get_flights_from_to', 'LHR', 'JFK')]
+
+    @pytest.mark.parametrize('call', CALLS, ids=lambda call: call[0])
+    @pytest.mark.parametrize('response, message', [
+        (CHALLENGE, 'Cloudflare'),
+        (_Response(404), 'HTTP 404'),
+        (_Response(content=b'<html><table></table></html>'), 'changed its page format'),
+        (_page('Data/SomethingElse'), 'probably unknown'),
+        (ConnectionError('down'), 'request failed'),
+    ], ids=['challenge', '404', 'old-page', 'redirected', 'network'])
+    def test_warns_and_returns_empty(self, site, call, response, message):
+        site.serve(response)
+        with pytest.warns(FlightDataWarning, match=message):
+            assert len(getattr(FlightData(), call[0])(*call[1:])) == 0
+        assert len(site.urls) == 1  # no pointless retry
+
+    def test_missing_prop(self, site):
+        site.serve(_page('Data/Airlines', renamed=[]))
+        with pytest.warns(FlightDataWarning, match="'airlines' is missing"):
+            assert FlightData().get_airlines() == []
+
+    def test_unknown_destination(self, site):
+        site.serve(_page('Data/AirportRoutes', airport=TestPages.LHR,
+                         selectedAirport=None, schedule=None))
+        with pytest.warns(FlightDataWarning, match='destination'):
+            assert FlightData().get_flights_from_to('LHR', 'ZZZ') == []
+
+    def test_transient_error_is_retried(self, site, no_warning):
+        site.serve(_Response(503), _Response(content=b'ok'))
+        assert ProcessorMixin().get_page_or_none('https://x/') == b'ok'
+
+    def test_token_is_not_leaked(self, site):
+        site.serve(CHALLENGE)
+        with pytest.warns(FlightDataWarning) as caught:
+            ProcessorMixin().get_page_or_none('https://x/list.json?token=secret')
+        assert 'secret' not in str(caught[0].message)
+
+    def test_blocked_login(self, monkeypatch):
+        monkeypatch.setattr(FlightData.session, 'post', lambda **kwargs: CHALLENGE)
+        with pytest.warns(FlightDataWarning, match='login: blocked by a Cloudflare'):
+            assert FlightData().login('a@b.com', 'pw') is False
+
+
+class TestDownload(object):
+
+    FLIGHT = {'identification': {'id': '43197da5'},
+              'time': {'scheduled': {'departure': 1798014000},
+                       'real': {'departure': 1798015349}}}
+    QUOTA = _Response(content=b'{"quotaLeft": 10}')
+
+    @pytest.fixture
+    def client(self):
+        f = FlightData()
+        f.AUTH_TOKEN = 'tok'
+        return f
+
+    def test_download(self, site, client, no_warning):
+        site.serve(self.QUOTA, _Response(content=b'<?xml version="1.0"?><kml/>'))
+        assert client.download_flight_track(self.FLIGHT).endswith(b'<kml/>')
+        assert site.urls[1] == ('https://www.flightradar24.com/download/?flight=43197da5'
+                                '&file=kml&trailLimit=0&history=1798014000')
+
+    def test_history_provides_the_flight_id(self, site, client, no_warning):
+        row = {'identification': {'id': '43197da5', 'row': 1, 'number': {'default': 'BA117'}},
+               'airport': {'origin': {'id': 1942, 'name': 'x'}},
+               'time': {'other': {'updated': 1}}}
+        site.serve(_Response(content=json.dumps(
+            {'result': {'response': {'data': [row]}}}).encode()))
+        flight = client.get_history_by_flight_number('BA117')[0]
+        assert flight['identification'] == {'id': '43197da5', 'number': {'default': 'BA117'}}
+        assert flight['airport']['origin'] == {'name': 'x'}
+        client.clear_last_request()
+
+    def test_requires_login(self, site):
+        with pytest.warns(FlightDataWarning, match='login is required'):
+            assert FlightData().download_flight_track(self.FLIGHT) is None
+        assert site.urls == []
+
+    def test_quota_used_up(self, site, client):
+        site.serve(_Response(content=b'{"quotaLeft": 0}'))
+        with pytest.warns(FlightDataWarning, match='quota'):
+            assert client.download_flight_track(self.FLIGHT) is None
+        assert len(site.urls) == 1
+
+    def test_flight_without_track(self, site, client):
+        flight = dict(self.FLIGHT, identification={'number': {}})
+        with pytest.warns(FlightDataWarning, match='no track'):
+            assert client.download_flight_track(flight) is None
+        assert site.urls == []
+
+    def test_html_answer_is_not_a_track(self, site, client):
+        site.serve(self.QUOTA, _Response(content=b'\n<!DOCTYPE html><html></html>'))
+        with pytest.warns(FlightDataWarning, match='no csv file'):
+            assert client.download_flight_track(self.FLIGHT, 'csv') is None
+
+    def test_unknown_format(self, client):
+        with pytest.raises(ValueError):
+            client.download_flight_track(self.FLIGHT, 'gpx')
+
+
+class TestProxy(object):
+
+    def test_set_and_unset(self, monkeypatch):
+        monkeypatch.setattr(FlightData.session, 'proxies', {})
+        f = FlightData(proxy='http://localhost:3128')
+        assert FlightData.session.proxies == {'all': 'http://localhost:3128'}
+        f.set_proxy(None)
+        assert FlightData.session.proxies == {}
+
+
+class TestCountryNames(object):
+
+    @pytest.mark.parametrize('raw, name, slug', [
+        ('INDIA', 'India', 'india'),
+        ('ISLE OF MAN', 'Isle of Man', 'isle-of-man'),
+        ('GUINEA-BISSAU', 'Guinea-Bissau', 'guinea-bissau'),
+        ('COCOS (KEELING) ISLANDS', 'Cocos (Keeling) Islands', 'cocos-keeling-islands'),
+        ('VIRGIN ISLANDS US', 'Virgin Islands US', 'virgin-islands-us'),
+        ('SAINT VINCENT AND THE GRENADINES', 'Saint Vincent and the Grenadines',
+         'saint-vincent-and-the-grenadines'),
+    ])
+    def test_name_and_slug(self, raw, name, slug):
+        assert country_name(raw) == name
+        assert country_slug(name) == slug
 
 
 # ---------------------------------------------------------------------------

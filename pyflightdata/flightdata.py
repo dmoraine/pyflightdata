@@ -23,10 +23,11 @@
 import time
 
 from .utils import *
-from .common import FlightMixin
+from .common import FlightMixin, describe_failure, warn
 from .common_fr24 import (AIRLINE_BASE, AIRLINE_FLT_BASE, AIRPORT_BASE,
                           AIRPORT_DATA_BASE, AIRPORT_DATA_BASE_EARLIER, FLT_BASE, FR24, LOGIN_URL,
-                          REG_BASE, ROOT, AIRLINE_FLT_BASE_POINTS, AIRLINE_FLEET_BASE)
+                          REG_BASE, ROOT, AIRPORT_ROUTE_BASE, AIRLINE_FLEET_BASE,
+                          country_slug)
 from jsonpath_rw import parse
 
 class FlightData(FlightMixin):
@@ -41,6 +42,7 @@ class FlightData(FlightMixin):
     Args:
         email (str): optional email ID used to login to flightradar24
         password (str): password for the user ID
+        proxy (str): optional proxy URL, see set_proxy
 
     Example::
 
@@ -52,10 +54,31 @@ class FlightData(FlightMixin):
 
     _fr24 = FR24()
 
-    def __init__(self, email=None, password=None):
+    def __init__(self, email=None, password=None, proxy=None):
         super(FlightData, self).__init__()
+        if proxy:
+            self.set_proxy(proxy)
         if email and password:
             self.login(email, password)
+
+    def set_proxy(self, proxy):
+        """Send all the requests through a proxy.
+
+        The HTTP session is shared, so this applies to every FlightData object. Without a call to this method,
+        the usual HTTPS_PROXY and ALL_PROXY environment variables are honoured.
+
+        Args:
+            proxy (str): The URL of an HTTP or SOCKS proxy, or None to stop using one
+
+        Example::
+
+            from pyflightdata import FlightData
+            f=FlightData(proxy='http://user:password@localhost:3128')
+            f.set_proxy('socks5h://localhost:1080')
+            f.set_proxy(None)
+
+        """
+        FlightMixin.session.proxies = {'all': proxy} if proxy else {}
 
     # Flight related information - primarily from flightradar24
     def get_flight_for_date(self,flight_number,date_str):
@@ -223,9 +246,45 @@ class FlightData(FlightMixin):
         url = REG_BASE.format(tail_number, str(self.AUTH_TOKEN), page, limit, self._fr24.timestamp)
         return self._fr24.get_data(url, True)
 
+    def download_flight_track(self, flight, file_format='kml'):
+        """Download the track of a past or live flight as a KML or CSV file.
+
+        This requires a login, with a flightradar24 plan that includes these downloads. Each download counts against
+        the quota of the account.
+
+        Args:
+            flight (dict): A flight, as returned by get_history_by_flight_number or get_history_by_tail_number
+            file_format (str): 'kml' or 'csv'
+
+        Returns:
+            bytes: The content of the file, or None if it is not available; a FlightDataWarning then tells why
+
+        Example::
+
+            from pyflightdata import FlightData
+            f=FlightData()
+            f.login(myemail,mypassword)
+            landed=[flight for flight in f.get_history_by_flight_number('BA117')
+                    if flight['status']['text'].startswith('Landed')]
+            track=f.download_flight_track(landed[0],'csv')
+            if track:
+                with open('BA117.csv','wb') as output:
+                    output.write(track)
+
+        """
+        if file_format not in ('kml', 'csv'):
+            raise ValueError("file_format must be 'kml' or 'csv'")
+        if not self.is_authenticated():
+            warn('download: a login is required')
+            return None
+        return self._fr24.get_flight_track(flight, file_format)
+
     def get_countries(self):
         """Returns a list of all countries
-        This can be used to get the country name/code as it is known on flightradar24
+        This can be used to get the country name as it is known on flightradar24
+
+        Returns:
+            A list of dicts with the ``country`` name and its number of ``airports``
         """
         return self._fr24.get_countries_data()
 
@@ -236,6 +295,9 @@ class FlightData(FlightMixin):
         Args:
             country (str): The country for which the airports will be fetched
 
+        Returns:
+            A list of dicts with the ``name``, ``city``, ``iata`` and ``icao`` codes of each airport
+
         Example::
 
             from pyflightdata import FlightData
@@ -243,7 +305,7 @@ class FlightData(FlightMixin):
             f.get_airports('India')
 
         """
-        url = AIRPORT_BASE.format(country.replace(" ", "-"))
+        url = AIRPORT_BASE.format(country_slug(country))
         return self._fr24.get_airports_data(url)
 
     def get_info_by_tail_number(self, tail_number, page=1, limit=100):
@@ -267,8 +329,8 @@ class FlightData(FlightMixin):
             f=FlightData()
             #optional login
             f.login(myemail,mypassword)
-            f.get_info_by_flight_number('VT-ANL')
-            f.get_info_by_flight_number('VT-ANL',page=1,limit=10)
+            f.get_info_by_tail_number('VT-ANL')
+            f.get_info_by_tail_number('VT-ANL',page=1,limit=10)
         """
         self._fr24.check_last_key(tail_number)
         url = REG_BASE.format(tail_number, str(self.AUTH_TOKEN), page, limit, self._fr24.timestamp)
@@ -332,15 +394,16 @@ class FlightData(FlightMixin):
     def get_flights_from_to(self, origin, destination):
         """Get the flights for a particular origin and destination.
 
-        Given an origin and destination this method returns the upcoming scheduled flights between these two points.
-        The data returned has the airline, airport and schedule information - this is subject to change in future.
+        Given an origin and destination this method returns the direct flights scheduled between these two points
+        for the current day and the next 7 days, sorted by departure time.
+        The data returned has the airline, airport, aircraft and scheduled departure information - this is subject to change in future.
 
         Args:
             origin (str): The origin airport code
             destination (str): The destination airport code
 
         Returns:
-            A list of dicts, one for each scheduled flight between the two points.
+            A list of dicts, one for each scheduled departure between the two points.
 
         Example::
             from pyflightdata import FlightData
@@ -349,9 +412,8 @@ class FlightData(FlightMixin):
             f.login(myemail,mypassword)
             f.get_flights_from_to('SIN','HYD')
         """
-        # assume limit 100 to return first 100 of any wild card search
-        url = AIRLINE_FLT_BASE_POINTS.format(origin, destination)
-        return self._fr24.get_airline_flight_data(url, by_airports=True)
+        url = AIRPORT_ROUTE_BASE.format(origin, destination)
+        return self._fr24.get_route_data(url)
 
     def get_airport_weather(self, iata, page=1, limit=100):
         """Retrieve the weather at an airport
@@ -424,7 +486,7 @@ class FlightData(FlightMixin):
             iata (str): The IATA code for an airport, e.g. HYD
 
         Returns:
-            The metar data for the airport
+            A dict of the raw metars by UTC time, e.g. '2023-07-16 04:20:00'
 
         Example::
 
@@ -637,8 +699,8 @@ class FlightData(FlightMixin):
             f=FlightData()
             #optional login
             f.login(myemail,mypassword)
-            f.get_images_by_flight_number('VT-ANL')
-            f.get_images_by_flight_number('VT-ANL',page=1,limit=10)
+            f.get_images_by_tail_number('VT-ANL')
+            f.get_images_by_tail_number('VT-ANL',page=1,limit=10)
         """
         self._fr24.check_last_key(tail_number)
         url = REG_BASE.format(tail_number, str(self.AUTH_TOKEN), page, limit,self._fr24.timestamp)
@@ -681,9 +743,11 @@ class FlightData(FlightMixin):
                     'Referer': 'https://www.flightradar24.com'
                 }
             )
-        except Exception:
+        except Exception as error:
+            warn('login: request failed ({0})'.format(type(error).__name__))
             return False
         if response.status_code != 200:
+            warn('login: {0}'.format(describe_failure(response)))
             return False
         try:
             payload = self._fr24.json_loads_byteified(response.content)

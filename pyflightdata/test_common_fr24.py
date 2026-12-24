@@ -66,61 +66,61 @@ class TestCommonFR24(object):
         assert self.fr24.get_data(url).__len__() >= 0
 
     def test_get_raw_country_data(self):
-        assert self.fr24.get_raw_country_data().__len__() >= 0
+        assert self.fr24.get_raw_country_data().__len__() > 0
 
     def test_process_raw_country_data(self):
         data = self.fr24.get_raw_country_data()
-        assert data.__len__() >= 0
+        assert data.__len__() > 0
         result = self.fr24.process_raw_country_data(data)
-        assert result.__len__() >= 0
+        assert result.__len__() > 0
 
     def test_get_raw_airport_data(self):
         assert self.fr24.get_raw_airport_data(
-            AIRPORT_BASE + 'India').__len__() >= 0
+            AIRPORT_BASE.format('india')).__len__() > 0
 
     def test_process_raw_airport_data(self):
-        data = self.fr24.get_raw_airport_data(AIRPORT_BASE + 'India')
-        assert data.__len__() >= 0
+        data = self.fr24.get_raw_airport_data(AIRPORT_BASE.format('india'))
+        assert data.__len__() > 0
         result = self.fr24.process_raw_airport_data(data)
-        assert result.__len__() >= 0
+        assert result.__len__() > 0
 
     def test_get_aircraft_data(self):
         assert self.fr24.get_aircraft_data(REG_BASE.format(
             'VT-ALL', '', FlightData.AUTH_TOKEN, 1, 100)).__len__() >= 0
 
     def test_get_countries_data(self):
-        assert self.fr24.get_countries_data().__len__() >= 0
+        assert self.fr24.get_countries_data().__len__() > 0
 
     def test_get_airlines_data(self):
-        assert self.fr24.get_airlines_data(REG_BASE).__len__() >= 0
+        assert self.fr24.get_airlines_data(AIRLINE_BASE.format('')).__len__() > 0
 
     def test_get_raw_airlines_data(self):
-        assert self.fr24.get_raw_airlines_data(REG_BASE).__len__() >= 0
+        assert self.fr24.get_raw_airlines_data(AIRLINE_BASE.format('')).__len__() > 0
 
     def test_process_raw_airlines_data(self):
-        data = self.fr24.get_raw_airlines_data(REG_BASE)
-        assert data.__len__() >= 0
+        data = self.fr24.get_raw_airlines_data(AIRLINE_BASE.format(''))
+        assert data.__len__() > 0
         result = self.fr24.process_raw_airlines_data(data)
-        assert result.__len__() >= 0
+        assert result.__len__() > 0
 
     def test_get_airline_fleet_data(self):
         assert self.fr24.get_airline_fleet_data(
-            AIRLINE_FLEET_BASE.format('lufthansa-dlh'),False).__len__() >= 0
+            AIRLINE_FLEET_BASE.format('lh-dlh'),False).__len__() > 0
 
     def test_process_raw_airline_fleet_data(self):
         data = self.fr24.get_raw_airline_fleet_data(AIRLINE_FLEET_BASE.format(
-            'lufthansa-dlh'))
-        assert data.__len__() >= 0
+            'lh-dlh'))
+        assert data.__len__() > 0
         result = self.fr24.process_raw_airline_fleet_data(data, False)
-        assert result.__len__() >= 0
+        assert result.__len__() > 0
 
     def test_get_airline_flight_data(self):
         assert self.fr24.get_airline_flight_data(
-            AIRLINE_FLT_BASE.format('ai1', 100)).__len__() >= 0
+            AIRLINE_FLT_BASE.format('ai1', 100)).__len__() > 0
 
-    def test_get_airline_flight_data_points(self):
-        assert self.fr24.get_airline_flight_data(
-            AIRLINE_FLT_BASE_POINTS.format('SIN', 'HYD')).__len__() >= 0
+    def test_get_route_data(self):
+        assert self.fr24.get_route_data(
+            AIRPORT_ROUTE_BASE.format('SIN', 'HYD')).__len__() > 0
 
     def test_get_airport_weather(self):
         data = self.fr24.get_airport_weather(

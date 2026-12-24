@@ -16,7 +16,11 @@ please prefer contributing there.
 Install
 -------
 
+If the original `pyflightdata` package is installed, remove it first: both provide the same
+`pyflightdata` module, and would overwrite each other.
+
 ```
+pip uninstall pyflightdata pyflightdata2
 pip install pyflightdata2
 ```
 
@@ -26,9 +30,81 @@ The import name is unchanged, so existing code keeps working:
 from pyflightdata import FlightData
 ```
 
-The test suite calls flightradar24 directly rather than mocking it, so CI runs
-are informational: GitHub-hosted runners get Cloudflare-blocked regardless of
-code correctness, unrelated to whether the library itself works.
+Login
+-----
+
+No account is needed: except for downloads, everything works anonymously, within the limits of the free
+flightradar24 plan (about a week of history). Log in to get what your own plan includes,
+such as a longer history, the serial number and age of the aircraft of a fleet, or the
+KML and CSV downloads:
+
+```python
+f = FlightData()
+if f.login('me@example.com', 'my-password'):   # or FlightData('me@example.com', 'my-password')
+    f.get_fleet('ba-baw')
+    f.logout()
+```
+
+`login` returns `False` if it fails. There is nothing to do about Cloudflare, the library
+handles it; if a request does get blocked, a warning says so (see below).
+
+Download the track of a flight
+------------------------------
+
+With a plan that includes it, and within its quota:
+
+```python
+landed = [flight for flight in f.get_history_by_flight_number('BA117')
+          if flight['status']['text'].startswith('Landed')]
+track = f.download_flight_track(landed[0], 'kml')   # or 'csv'
+if track:
+    with open('BA117.kml', 'wb') as output:
+        output.write(track)
+```
+
+Proxy
+-----
+
+```python
+f = FlightData(proxy='http://user:password@localhost:3128')   # or socks5h://...
+```
+
+The proxy applies to all `FlightData` objects. `f.set_proxy(None)` stops using it.
+
+Empty results and warnings
+--------------------------
+
+When flightradar24 blocks a request, does not know what you asked for, or changes its
+pages, the methods return an empty result and emit a `FlightDataWarning` saying why.
+To get an exception instead:
+
+```python
+import warnings
+from pyflightdata import FlightDataWarning
+
+warnings.simplefilter('error', FlightDataWarning)
+```
+
+Changes in 0.10.0
+-----------------
+
+flightradar24 rebuilt its data pages, which broke several methods. They work again, with
+a few differences due to what the site now publishes:
+
+- `get_countries`: no more `img` (flag); new `airports` (number of airports)
+- `get_airports`: no more `lat` and `lon`; new `city` and `icao`
+- `get_flights_from_to`: one record per scheduled departure for the current day and the
+  next 7 days; the callsign, status and arrival time are no longer available
+
+New: `download_flight_track`, proxy support, `FlightDataWarning`, and the flight `id` in the
+`identification` of the flights history.
+
+Tests
+-----
+
+`pytest pyflightdata/test_unit.py` runs offline and gates the CI. The other tests call
+flightradar24 directly; they are informational in CI, as GitHub-hosted runners get
+blocked by Cloudflare regardless of code correctness.
 
 Licence
 -------
